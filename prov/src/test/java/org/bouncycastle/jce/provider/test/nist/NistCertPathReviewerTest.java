@@ -7,6 +7,8 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Security;
 import java.security.cert.CertPath;
+import java.security.cert.CertPathValidator;
+import java.security.cert.CertPathValidatorException;
 import java.security.cert.CertStore;
 import java.security.cert.CertificateFactory;
 import java.security.cert.CollectionCertStoreParameters;
@@ -35,6 +37,9 @@ import org.bouncycastle.asn1.x509.BasicConstraints;
 import org.bouncycastle.asn1.x509.Extension;
 import org.bouncycastle.asn1.x509.GeneralName;
 import org.bouncycastle.asn1.x509.GeneralNames;
+import org.bouncycastle.asn1.x509.GeneralSubtree;
+import org.bouncycastle.asn1.x509.KeyUsage;
+import org.bouncycastle.asn1.x509.NameConstraints;
 import org.bouncycastle.asn1.x509.X509Extension;
 import org.bouncycastle.jce.X509Principal;
 import org.bouncycastle.i18n.ErrorBundle;
@@ -140,6 +145,128 @@ public class NistCertPathReviewerTest
         for (int i = 0; i != errors.size(); i++)
         {
             if ("CertPathReviewer.subjAltNameExtError".equals(((ErrorBundle)errors.get(i)).getId()))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * CVE-2026-71889: RFC 5280 sec. 6.1.3 (b) and (c) apply the accumulated name constraints to
+     * every certificate in the path, the target certificate included - the self-issued exemption in
+     * sec. 4.2.1.10 is waived for the final certificate, and sec. 6.1.5 (wrap-up) does not revisit
+     * name constraints. The reviewer drove the check from a loop bound of index &gt; 0, which is the
+     * bound the CA-only steps want; index 0 is the end-entity certificate under the standard
+     * CertPath ordering, so a leaf whose subject or SAN violated its issuing CA's constraints
+     * reviewed as valid with no errors at all, while CertPathValidator("PKIX") rejected the
+     * identical chain.
+     */
+    public void testNameConstraintsAppliedToLeaf()
+        throws Exception
+    {
+        KeyPairGenerator kpGen = KeyPairGenerator.getInstance("RSA", "BC");
+        kpGen.initialize(2048);
+        KeyPair rootKp = kpGen.generateKeyPair();
+        KeyPair intKp = kpGen.generateKeyPair();
+        KeyPair leafKp = kpGen.generateKeyPair();
+
+        String rootDn = "CN=NC Test Root CA";
+        String intDn = "CN=NC Constrained Intermediate CA";
+
+        X509Certificate rootCert = makeNcCert(rootDn, rootDn, rootKp, rootKp.getPrivate(), 1,
+            new BasicConstraints(true), new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign), null, null);
+
+        GeneralSubtree permitted = new GeneralSubtree(new GeneralName(GeneralName.dNSName, "partner-a.example.com"));
+        X509Certificate intCert = makeNcCert(rootDn, intDn, intKp, rootKp.getPrivate(), 2,
+            new BasicConstraints(0), new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign),
+            new NameConstraints(new GeneralSubtree[]{ permitted }, null), null);
+
+        Set trust = Collections.singleton(new TrustAnchor(rootCert, null));
+
+        // a leaf the constrained CA was never authorised to vouch for
+        CertPath badPath = makeNcPath(intDn, intKp, intCert, leafKp, "attacker.evil.com");
+
+        PKIXParameters badParam = new PKIXParameters(trust);
+        badParam.setRevocationEnabled(false);
+
+        // ground truth: the trust-deciding validator rejects it
+        try
+        {
+            CertPathValidator.getInstance("PKIX", "BC").validate(badPath, badParam);
+            fail("CertPathValidator accepted a name-constraint-violating leaf");
+        }
+        catch (CertPathValidatorException e)
+        {
+            // expected
+        }
+
+        PKIXCertPathReviewer legacy = new PKIXCertPathReviewer();
+        legacy.init(badPath, badParam);
+        assertFalse("legacy reviewer accepted a name-constraint-violating leaf", legacy.isValidCertPath());
+        assertTrue("legacy reviewer did not report the violation against the leaf",
+            hasMessage(legacy.getErrors(0), "CertPathReviewer.notPermittedEmail"));
+
+        // compatibility control: a leaf inside the permitted subtree still reviews as valid
+        CertPath goodPath = makeNcPath(intDn, intKp, intCert, leafKp, "host.partner-a.example.com");
+
+        PKIXParameters goodParam = new PKIXParameters(trust);
+        goodParam.setRevocationEnabled(false);
+
+        CertPathValidator.getInstance("PKIX", "BC").validate(goodPath, goodParam);
+
+        PKIXCertPathReviewer okLegacy = new PKIXCertPathReviewer();
+        okLegacy.init(goodPath, goodParam);
+        assertTrue("legacy reviewer rejected a compliant leaf", okLegacy.isValidCertPath());
+    }
+
+    private static X509Certificate makeNcCert(String issuer, String subject, KeyPair subjectKp,
+        java.security.PrivateKey signer, int serial, BasicConstraints basicConstraints, KeyUsage keyUsage,
+        NameConstraints nameConstraints, String sanDns)
+        throws Exception
+    {
+        long now = System.currentTimeMillis();
+        X509V3CertificateGenerator gen = new X509V3CertificateGenerator();
+        gen.setSerialNumber(BigInteger.valueOf(serial));
+        gen.setIssuerDN(new X509Principal(issuer));
+        gen.setSubjectDN(new X509Principal(subject));
+        gen.setNotBefore(new java.util.Date(now - 86400000L));
+        gen.setNotAfter(new java.util.Date(now + 86400000L * 3650));
+        gen.setPublicKey(subjectKp.getPublic());
+        gen.setSignatureAlgorithm("SHA256withRSA");
+        gen.addExtension(Extension.basicConstraints, true, basicConstraints);
+        gen.addExtension(Extension.keyUsage, true, keyUsage);
+        if (nameConstraints != null)
+        {
+            gen.addExtension(Extension.nameConstraints, true, nameConstraints);
+        }
+        if (sanDns != null)
+        {
+            gen.addExtension(Extension.subjectAlternativeName, false,
+                new GeneralNames(new GeneralName(GeneralName.dNSName, sanDns)));
+        }
+        return gen.generate(signer, "BC");
+    }
+
+    private static CertPath makeNcPath(String issuerDn, KeyPair issuerKp, X509Certificate issuerCert,
+        KeyPair leafKp, String leafDns)
+        throws Exception
+    {
+        X509Certificate leafCert = makeNcCert(issuerDn, "CN=" + leafDns, leafKp, issuerKp.getPrivate(), 3,
+            new BasicConstraints(false), new KeyUsage(KeyUsage.digitalSignature), null, leafDns);
+
+        List chain = new ArrayList();
+        chain.add(leafCert);
+        chain.add(issuerCert);
+
+        return CertificateFactory.getInstance("X.509", "BC").generateCertPath(chain);
+    }
+
+    private static boolean hasMessage(List messages, String id)
+    {
+        for (int i = 0; i != messages.size(); i++)
+        {
+            if (id.equals(((ErrorBundle)messages.get(i)).getId()))
             {
                 return true;
             }
@@ -557,7 +684,82 @@ public class NistCertPathReviewerTest
                 "CertPathReviewer.invalidPolicy",
                 "Path processing failed on policy.");
     }
-    
+
+    /*
+     * 4.13 Name Constraints - RFC 5280 sec. 6.1.3 (b) and (c) apply the accumulated name
+     * constraints to every certificate in the path, the end-entity certificate included.
+     */
+    public void testValidDNnameConstraintsTest1()
+        throws Exception
+    {
+        doAcceptingTest(TRUST_ANCHOR_ROOT_CERTIFICATE,
+                new String[] { "ValidDNnameConstraintsTest1EE", "nameConstraintsDN1CACert" },
+                new String[] { TRUST_ANCHOR_ROOT_CRL, "nameConstraintsDN1CACRL" });
+    }
+
+    public void testInvalidDNnameConstraintsTest2()
+        throws Exception
+    {
+        doNameConstraintErrorTest(TRUST_ANCHOR_ROOT_CERTIFICATE,
+                new String[] { "InvalidDNnameConstraintsTest2EE", "nameConstraintsDN1CACert" },
+                new String[] { TRUST_ANCHOR_ROOT_CRL, "nameConstraintsDN1CACRL" },
+                "CertPathReviewer.notPermittedDN");
+    }
+
+    public void testValidRFC822nameConstraintsTest21()
+        throws Exception
+    {
+        doAcceptingTest(TRUST_ANCHOR_ROOT_CERTIFICATE,
+                new String[] { "ValidRFC822nameConstraintsTest21EE", "nameConstraintsRFC822CA1Cert" },
+                new String[] { TRUST_ANCHOR_ROOT_CRL, "nameConstraintsRFC822CA1CRL" });
+    }
+
+    public void testInvalidRFC822nameConstraintsTest22()
+        throws Exception
+    {
+        doNameConstraintErrorTest(TRUST_ANCHOR_ROOT_CERTIFICATE,
+                new String[] { "InvalidRFC822nameConstraintsTest22EE", "nameConstraintsRFC822CA1Cert" },
+                new String[] { TRUST_ANCHOR_ROOT_CRL, "nameConstraintsRFC822CA1CRL" },
+                "CertPathReviewer.notPermittedEmail");
+    }
+
+    public void testValidDNSnameConstraintsTest30()
+        throws Exception
+    {
+        doAcceptingTest(TRUST_ANCHOR_ROOT_CERTIFICATE,
+                new String[] { "ValidDNSnameConstraintsTest30EE", "nameConstraintsDNS1CACert" },
+                new String[] { TRUST_ANCHOR_ROOT_CRL, "nameConstraintsDNS1CACRL" });
+    }
+
+    public void testInvalidDNSnameConstraintsTest31()
+        throws Exception
+    {
+        doNameConstraintErrorTest(TRUST_ANCHOR_ROOT_CERTIFICATE,
+                new String[] { "InvalidDNSnameConstraintsTest31EE", "nameConstraintsDNS1CACert" },
+                new String[] { TRUST_ANCHOR_ROOT_CRL, "nameConstraintsDNS1CACRL" },
+                "CertPathReviewer.notPermittedEmail");
+    }
+
+    private void doNameConstraintErrorTest(
+        String      trustAnchor,
+        String[]    certs,
+        String[]    crls,
+        String      messageId)
+        throws Exception
+    {
+        PKIXCertPathReviewer result = doTest(trustAnchor, certs, crls);
+        if (result.isValidCertPath())
+        {
+            fail("path accepted when should be rejected");
+        }
+
+        // the violation must be reported against the end-entity certificate (index 0)
+        List errors = result.getErrors(0);
+        assertFalse("no error reported against the end-entity certificate", errors.isEmpty());
+        ErrorBundle msg = (ErrorBundle)errors.iterator().next();
+        assertEquals(messageId, msg.getId());
+    }
+
     private void doAcceptingTest(
         String      trustAnchor,
         String[]    certs,

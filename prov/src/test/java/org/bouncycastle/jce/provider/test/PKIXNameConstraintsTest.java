@@ -118,7 +118,7 @@ public class PKIXNameConstraintsTest
     { "test.de", "www.test.de", "www.test.de" };
 
     private final static String dnsintersect[] =
-    { "www.test.de", null, null };
+    { "www.test.de", null, "www.test.de" };
 
     private final static String dnsunion[][] =
     {
@@ -262,6 +262,45 @@ public class PKIXNameConstraintsTest
         }
 
         testNameConstraintBypasses();
+        testEqualDNSIntersection();
+    }
+
+    /**
+     * CVE-2026-71889: intersecting a permitted dNSName subtree with an identical one - two CAs in
+     * a path both constraining to the same domain - must keep that domain. intersectDNS only kept
+     * a name that was strictly within the other, so equal domains produced an empty permitted set
+     * and every dNSName was refused.
+     */
+    private void testEqualDNSIntersection()
+        throws Exception
+    {
+        PKIXNameConstraintValidator validator = new PKIXNameConstraintValidator();
+        validator.intersectPermittedSubtree(new GeneralSubtree(dnsName("example.com")));
+        validator.intersectPermittedSubtree(new GeneralSubtree(dnsName("example.com")));
+
+        try
+        {
+            validator.checkPermitted(dnsName("example.com"));
+            validator.checkPermitted(dnsName("host.example.com"));
+        }
+        catch (PKIXNameConstraintValidatorException e)
+        {
+            fail("name inside a domain permitted twice refused: " + e.getMessage());
+        }
+
+        try
+        {
+            validator.checkPermitted(dnsName("host.evil.com"));
+            fail("name outside a domain permitted twice allowed");
+        }
+        catch (PKIXNameConstraintValidatorException e)
+        {
+            // expected
+        }
+
+        PKIXNameConstraintValidator expected = new PKIXNameConstraintValidator();
+        expected.intersectPermittedSubtree(new GeneralSubtree(dnsName("example.com")));
+        isTrue("intersection of equal dNSName subtrees must be that subtree", expected.equals(validator));
     }
 
     private void testNameConstraintBypasses()
